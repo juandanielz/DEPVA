@@ -1,0 +1,78 @@
+import os
+os.environ["QT_QPA_PLATFORM"] = "xcb"
+
+import time
+import cv2
+from picamera2 import Picamera2
+from ultralytics import YOLO
+
+# Clases de COCO con mayor riesgo de colisión o tropiezo en desplazamiento
+CLASES_RIESGO = [
+    0,              # persona
+    1, 2, 3, 5, 7,  # bicicleta, auto, moto, bus, camión
+    10, 11,         # hidrante, señal (postes bajos/verticales)
+    15, 16,         # gato, perro (tropiezo a nivel de suelo)
+    24, 25, 28,     # mochila, paraguas, maleta en el suelo
+    56, 57, 58, 60  # silla, sofá, maceta, mesa
+]
+
+ETIQUETAS_ES = {
+    0: "persona", 1: "bicicleta", 2: "auto", 3: "moto",
+    5: "autobús", 7: "camión", 10: "hidrante", 11: "señal",
+    15: "gato", 16: "perro", 24: "mochila", 25: "paraguas",
+    28: "maleta", 56: "silla", 57: "sofá", 58: "maceta", 60: "mesa"
+}
+
+ANCHO, ALTO = 640, 480
+AREA_TOTAL = ANCHO * ALTO
+COOLDOWN_SEG = 2.5
+ultimo_aviso = {}
+
+model = YOLO("yolo11n.pt")
+picam2 = Picamera2()
+picam2.configure(picam2.create_preview_configuration(main={"format": "RGB888", "size": (ANCHO, ALTO)}))
+picam2.start()
+
+def obtener_zona(cx):
+    if cx < ANCHO * 0.35:
+        return "a la izquierda"
+    elif cx > ANCHO * 0.65:
+        return "a la derecha"
+    return "al frente"
+
+while True:
+    frame = picam2.capture_array()
+    results = model.predict(
+        source=frame,
+        imgsz=320,
+        conf=0.55,
+        classes=CLASES_RIESGO,
+        verbose=False,
+    )
+
+    ahora = time.time()
+    annotated = results[0].plot()
+
+    for box in results[0].boxes:
+        cls_id = int(box.cls[0])
+        x1, y1, x2, y2 = box.xyxy[0].tolist()
+        cx = (x1 + x2) / 2
+        ratio_area = ((x2 - x1) * (y2 - y1)) / AREA_TOTAL
+
+        # Filtrar solo objetos lo suficientemente grandes (cercanos) para ser riesgo de choque
+        if ratio_area >= 0.08:
+            zona = obtener_zona(cx)
+            nombre = ETIQUETAS_ES.get(cls_id, "obstáculo")
+            clave = f"{nombre}_{zona}"
+
+            if ahora - ultimo_aviso.get(clave, 0) > COOLDOWN_SEG:
+                ultimo_aviso[clave] = ahora
+                urgencia = "MUY CERCA" if ratio_area >= 0.22 else "cerca"
+                print(f"[ALERTA] {nombre.capitalize()} {zona} ({urgencia})")
+
+    cv2.imshow("DEPVA - Navegacion", annotated)
+    if cv2.waitKey(1) & 0xFF == ord("q"):
+        break
+
+cv2.destroyAllWindows()
+picam2.stop()
